@@ -10,7 +10,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 enum class AutoBackupStatus {
     NOT_CONFIGURED,
@@ -46,6 +49,9 @@ class AutoBackupManager(
     private val prefs: SharedPreferences by lazy {
         preferences ?: context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
+
+    private val stateMutex = Mutex()
+    private val configEpoch = AtomicLong(0L)
 
     private val _backupState = MutableStateFlow(readInitialState())
     val backupState: StateFlow<AutoBackupState> = _backupState.asStateFlow()
@@ -122,9 +128,14 @@ class AutoBackupManager(
     }
 
     suspend fun refreshStatus(): AutoBackupState = withContext(ioDispatcher) {
-        val evaluated = evaluateStatus()
-        _backupState.value = evaluated
-        evaluated
+        stateMutex.withLock {
+            val startEpoch = configEpoch.get()
+            val evaluated = evaluateStatus()
+            if (configEpoch.get() == startEpoch) {
+                _backupState.value = evaluated
+            }
+            _backupState.value
+        }
     }
 
     fun getAutoBackupUri(): Uri? {
@@ -142,6 +153,7 @@ class AutoBackupManager(
     }
 
     fun setAutoBackupUri(uri: Uri?) {
+        configEpoch.incrementAndGet()
         val editor = prefs.edit()
         if (uri != null) {
             editor
@@ -178,61 +190,71 @@ class AutoBackupManager(
     }
 
     suspend fun writeBackup(jsonContent: String): Boolean = withContext(ioDispatcher) {
-        val treeUri = getAutoBackupUri()
-        if (treeUri == null) {
-            _backupState.value = evaluateStatus()
-            return@withContext false
-        }
+        stateMutex.withLock {
+            val startEpoch = configEpoch.get()
+            val treeUri = getAutoBackupUri()
+            if (treeUri == null) {
+                if (configEpoch.get() == startEpoch) {
+                    _backupState.value = evaluateStatus()
+                }
+                return@withLock false
+            }
 
-        val succeeded = try {
-            val treeDocument = DocumentFile.fromTreeUri(context, treeUri)
-            if (treeDocument == null || !treeDocument.canWrite()) {
-                Log.w(TAG, "Tree document is null or not writable: $treeUri")
-                false
-            } else {
-                val targetFile = treeDocument.findFile(BACKUP_FILE_NAME)
-                    ?: treeDocument.createFile("application/json", BACKUP_FILE_NAME)
-
-                if (targetFile == null) {
-                    Log.e(TAG, "Failed to find or create backup file: $BACKUP_FILE_NAME")
+            val succeeded = try {
+                val treeDocument = DocumentFile.fromTreeUri(context, treeUri)
+                if (treeDocument == null || !treeDocument.canWrite()) {
+                    Log.w(TAG, "Tree document is null or not writable: $treeUri")
                     false
                 } else {
-                    context.contentResolver.openOutputStream(targetFile.uri, "wt")?.use { outputStream ->
-                        outputStream.bufferedWriter().use { writer ->
-                            writer.write(jsonContent)
-                        }
-                        Log.d(TAG, "Auto-backup successfully written to ${targetFile.uri}")
-                        true
-                    } ?: run {
-                        Log.e(TAG, "Could not open output stream for ${targetFile.uri}")
+                    val targetFile = treeDocument.findFile(BACKUP_FILE_NAME)
+                        ?: treeDocument.createFile("application/json", BACKUP_FILE_NAME)
+
+                    if (targetFile == null) {
+                        Log.e(TAG, "Failed to find or create backup file: $BACKUP_FILE_NAME")
                         false
+                    } else {
+                        context.contentResolver.openOutputStream(targetFile.uri, "wt")?.use { outputStream ->
+                            outputStream.bufferedWriter().use { writer ->
+                                writer.write(jsonContent)
+                            }
+                            Log.d(TAG, "Auto-backup successfully written to ${targetFile.uri}")
+                            true
+                        } ?: run {
+                            Log.e(TAG, "Could not open output stream for ${targetFile.uri}")
+                            false
+                        }
                     }
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error writing auto-backup to folder: $treeUri", e)
+                false
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error writing auto-backup to folder: $treeUri", e)
-            false
-        }
 
-        if (succeeded) {
-            val now = wallClock()
-            prefs.edit()
-                .putLong(KEY_LAST_AUTO_BACKUP_TIMESTAMP, now)
-                .putBoolean(KEY_LAST_AUTO_BACKUP_SUCCESS, true)
-                .apply()
-            _backupState.value = AutoBackupState(
-                status = AutoBackupStatus.ACTIVE,
-                lastSuccessTimestamp = now,
-                lastAttemptSucceeded = true,
-                reminderSnoozedUntil = prefs.getLong(KEY_AUTO_BACKUP_REMINDER_SNOOZED_UNTIL, 0L)
-            )
-        } else {
-            prefs.edit()
-                .putBoolean(KEY_LAST_AUTO_BACKUP_SUCCESS, false)
-                .apply()
-            _backupState.value = evaluateStatus()
-        }
+            // Skip committing stale results if the user changed or disabled the folder mid-write.
+            if (configEpoch.get() != startEpoch) {
+                return@withLock false
+            }
 
-        succeeded
+            if (succeeded) {
+                val now = wallClock()
+                prefs.edit()
+                    .putLong(KEY_LAST_AUTO_BACKUP_TIMESTAMP, now)
+                    .putBoolean(KEY_LAST_AUTO_BACKUP_SUCCESS, true)
+                    .apply()
+                _backupState.value = AutoBackupState(
+                    status = AutoBackupStatus.ACTIVE,
+                    lastSuccessTimestamp = now,
+                    lastAttemptSucceeded = true,
+                    reminderSnoozedUntil = prefs.getLong(KEY_AUTO_BACKUP_REMINDER_SNOOZED_UNTIL, 0L)
+                )
+            } else {
+                prefs.edit()
+                    .putBoolean(KEY_LAST_AUTO_BACKUP_SUCCESS, false)
+                    .apply()
+                _backupState.value = evaluateStatus()
+            }
+
+            succeeded
+        }
     }
 }

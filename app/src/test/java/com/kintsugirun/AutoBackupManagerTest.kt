@@ -9,6 +9,9 @@ import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import com.google.common.truth.Truth.assertThat
 import io.mockk.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.AfterClass
@@ -327,5 +330,92 @@ class AutoBackupManagerTest {
         val expectedSnooze = fakeNow + AutoBackupManager.SEVEN_DAYS_MS
         assertThat(prefStorage[AutoBackupManager.KEY_AUTO_BACKUP_REMINDER_SNOOZED_UNTIL]).isEqualTo(expectedSnooze)
         assertThat(manager.backupState.value.reminderSnoozedUntil).isEqualTo(expectedSnooze)
+    }
+
+    @Test
+    fun `writeBackup succeeding after setAutoBackupUri(null) does not overwrite NOT_CONFIGURED or success pref`() = runTest(testDispatcher) {
+        val treeUri = mockk<Uri>()
+        every { treeUri.toString() } returns "content://tree/folder"
+        manager.setAutoBackupUri(treeUri)
+        stubPersistedPermission("content://tree/folder", isWrite = true)
+        val mockTreeDoc = stubWritableTree(canWrite = true)
+
+        val mockFile = mockk<DocumentFile>()
+        val fileUri = mockk<Uri>()
+        every { mockFile.uri } returns fileUri
+        every { mockTreeDoc.findFile(AutoBackupManager.BACKUP_FILE_NAME) } returns mockFile
+
+        val writeStarted = CompletableDeferred<Unit>()
+        val allowWriteFinish = CompletableDeferred<Unit>()
+        val outputStream = object : ByteArrayOutputStream() {
+            override fun close() {
+                super.close()
+                // Simulate disable happening before writeBackup commits prefs/state
+                manager.setAutoBackupUri(null)
+            }
+        }
+        every { contentResolver.openOutputStream(fileUri, "wt") } answers {
+            writeStarted.complete(Unit)
+            outputStream
+        }
+
+        val writeJob = launch { manager.writeBackup("""{"workouts":[]}""") }
+        testScheduler.advanceUntilIdle()
+        writeJob.join()
+
+        assertThat(manager.backupState.value.status).isEqualTo(AutoBackupStatus.NOT_CONFIGURED)
+        assertThat(prefStorage.containsKey(AutoBackupManager.KEY_AUTO_BACKUP_URI)).isFalse()
+        assertThat(prefStorage.containsKey(AutoBackupManager.KEY_LAST_AUTO_BACKUP_SUCCESS)).isFalse()
+        assertThat(prefStorage.containsKey(AutoBackupManager.KEY_LAST_AUTO_BACKUP_TIMESTAMP)).isFalse()
+        allowWriteFinish.complete(Unit)
+    }
+
+    @Test
+    fun `writeBackup failing after setAutoBackupUri(newUri) does not mark new folder WRITE_FAILED`() = runTest(testDispatcher) {
+        val oldUri = mockk<Uri>()
+        every { oldUri.toString() } returns "content://tree/old"
+        val newUri = mockk<Uri>()
+        every { newUri.toString() } returns "content://tree/new"
+        manager.setAutoBackupUri(oldUri)
+        stubPersistedPermission("content://tree/old", isWrite = true)
+        val mockTreeDoc = stubWritableTree(canWrite = true)
+
+        val mockFile = mockk<DocumentFile>()
+        val fileUri = mockk<Uri>()
+        every { mockFile.uri } returns fileUri
+        every { mockTreeDoc.findFile(AutoBackupManager.BACKUP_FILE_NAME) } returns mockFile
+        every { contentResolver.openOutputStream(fileUri, "wt") } answers {
+            manager.setAutoBackupUri(newUri)
+            stubPersistedPermission("content://tree/new", isWrite = true)
+            throw IOException("Old folder failed")
+        }
+
+        val result = manager.writeBackup("""{"workouts":[]}""")
+
+        assertThat(result).isFalse()
+        assertThat(prefStorage.containsKey(AutoBackupManager.KEY_LAST_AUTO_BACKUP_SUCCESS)).isFalse()
+        assertThat(manager.refreshStatus().status).isEqualTo(AutoBackupStatus.ACTIVE)
+    }
+
+    @Test
+    fun `refreshStatus does not clobber WRITE_FAILED set by a concurrent writeBackup failure`() = runTest(testDispatcher) {
+        val treeUri = mockk<Uri>()
+        every { treeUri.toString() } returns "content://tree/folder"
+        manager.setAutoBackupUri(treeUri)
+        stubPersistedPermission("content://tree/folder", isWrite = true)
+        val mockTreeDoc = stubWritableTree(canWrite = true)
+        val mockFile = mockk<DocumentFile>()
+        val fileUri = mockk<Uri>()
+        every { mockFile.uri } returns fileUri
+        every { mockTreeDoc.findFile(AutoBackupManager.BACKUP_FILE_NAME) } returns mockFile
+        every { contentResolver.openOutputStream(fileUri, "wt") } throws IOException("Disk full")
+
+        val refreshJob = launch { manager.refreshStatus() }
+        val writeJob = launch { manager.writeBackup("""{"workouts":[]}""") }
+        testScheduler.advanceUntilIdle()
+        refreshJob.join()
+        writeJob.join()
+
+        assertThat(manager.backupState.value.status).isEqualTo(AutoBackupStatus.WRITE_FAILED)
     }
 }

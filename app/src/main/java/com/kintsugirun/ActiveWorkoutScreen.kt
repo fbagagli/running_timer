@@ -48,8 +48,10 @@ fun ActiveWorkoutScreen(
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        PermissionStatusHelper.markLocationRequested(context)
+    ) { results ->
+        if (results.isNotEmpty()) {
+            PermissionStatusHelper.markLocationRequested(context)
+        }
     }
 
     LaunchedEffect(Unit) {

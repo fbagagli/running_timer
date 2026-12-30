@@ -149,11 +149,12 @@ class HomeViewModel(
         _clockTick.value = wallClock()
     }
 
-    fun enableAutoBackup(treeUri: Uri) {
+    fun enableAutoBackup(treeUri: Uri, onComplete: ((AutoBackupStatus) -> Unit)? = null) {
         autoBackupManager?.setAutoBackupUri(treeUri)
         viewModelScope.launch {
             autoBackupManager?.refreshStatus()
             repository.triggerAutoBackup()
+            onComplete?.invoke(autoBackupState.value.status)
         }
     }
 

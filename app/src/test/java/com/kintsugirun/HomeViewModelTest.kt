@@ -426,4 +426,26 @@ class HomeViewModelTest {
 
         verify(exactly = 1) { autoBackupManager.snoozeBackupReminder(any()) }
     }
+
+    @Test
+    fun `enableAutoBackup reports resulting status via callback after refresh and initial write`() = runTest {
+        val stateFlow = MutableStateFlow(AutoBackupState(status = AutoBackupStatus.NOT_CONFIGURED))
+        val autoBackupManager = mockk<AutoBackupManager>(relaxed = true)
+        every { autoBackupManager.backupState } returns stateFlow
+        coEvery { autoBackupManager.refreshStatus() } answers {
+            val failed = AutoBackupState(status = AutoBackupStatus.WRITE_FAILED)
+            stateFlow.value = failed
+            failed
+        }
+        val mockUri = mockk<Uri>()
+        var reportedStatus: AutoBackupStatus? = null
+
+        val viewModel = HomeViewModel(repository, autoBackupManager)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.enableAutoBackup(mockUri) { status -> reportedStatus = status }
+        testScheduler.advanceUntilIdle()
+
+        assertThat(reportedStatus).isEqualTo(AutoBackupStatus.WRITE_FAILED)
+    }
 }

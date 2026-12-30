@@ -10,6 +10,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsRun
 import androidx.compose.material.icons.filled.Add
@@ -90,8 +92,10 @@ fun HomeScreen(
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        PermissionStatusHelper.markLocationRequested(context)
+    ) { results ->
+        if (results.isNotEmpty()) {
+            PermissionStatusHelper.markLocationRequested(context)
+        }
         refreshPermissions()
     }
 
@@ -108,7 +112,6 @@ fun HomeScreen(
             shouldShowRationale = shouldShowRationale
         )
         if (action == PermissionAction.REQUEST_RUNTIME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            PermissionStatusHelper.markNotificationsRequested(context)
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             PermissionStatusHelper.openSettingsSafely(
@@ -129,7 +132,6 @@ fun HomeScreen(
             shouldShowRationale = shouldShowRationale
         )
         if (action == PermissionAction.REQUEST_RUNTIME) {
-            PermissionStatusHelper.markLocationRequested(context)
             locationPermissionLauncher.launch(
                 arrayOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
@@ -151,9 +153,16 @@ fun HomeScreen(
             try {
                 val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 context.contentResolver.takePersistableUriPermission(uri, takeFlags)
-                viewModel.enableAutoBackup(uri)
-                coroutineScope.launch {
-                    snackbarHostState.showSnackbar("Auto-backup attivato")
+                viewModel.enableAutoBackup(uri) { status ->
+                    val message = when (status) {
+                        AutoBackupStatus.ACTIVE -> "Auto-backup attivato"
+                        AutoBackupStatus.PERMISSION_LOST -> "Cartella non scrivibile: scegli un'altra cartella"
+                        AutoBackupStatus.WRITE_FAILED -> "Auto-backup configurato, ma il primo salvataggio è fallito"
+                        AutoBackupStatus.NOT_CONFIGURED -> "Impossibile attivare l'auto-backup"
+                    }
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar(message)
+                    }
                 }
             } catch (_: Exception) {
                 coroutineScope.launch {
@@ -413,28 +422,32 @@ fun HomeScreen(
         }
     ) { paddingValues ->
         if (selectedTab == 0) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(paddingValues)
-            ) {
-                HomeAlertsBanner(
-                    alertsState = alertsState,
-                    onActivateNotifications = onRequestNotifications,
-                    onGrantLocation = onRequestFineLocation,
-                    onRestoreBackupFolder = { autoBackupFolderLauncher.launch(null) },
-                    onRetryBackup = { viewModel.retryAutoBackup() },
-                    onDismissWarnings = { viewModel.dismissWarningsForSession() },
-                    onConfigureBackup = { autoBackupFolderLauncher.launch(null) },
-                    onSnoozeBackupReminder = { viewModel.snoozeBackupReminder() },
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)
-                )
-
-                if (workouts.isEmpty()) {
+            val hasBanner = alertsState.showWarningsBanner || alertsState.showBackupReminder
+            if (workouts.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(paddingValues)
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (hasBanner) {
+                        HomeAlertsBanner(
+                            alertsState = alertsState,
+                            onActivateNotifications = onRequestNotifications,
+                            onGrantLocation = onRequestFineLocation,
+                            onRestoreBackupFolder = { autoBackupFolderLauncher.launch(null) },
+                            onRetryBackup = { viewModel.retryAutoBackup() },
+                            onDismissWarnings = { viewModel.dismissWarningsForSession() },
+                            onConfigureBackup = { autoBackupFolderLauncher.launch(null) },
+                            onSnoozeBackupReminder = { viewModel.snoozeBackupReminder() }
+                        )
+                    }
                     Box(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(16.dp),
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -442,19 +455,36 @@ fun HomeScreen(
                             style = MaterialTheme.typography.bodyLarge
                         )
                     }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(workouts, key = { it.id }) { workout ->
-                            WorkoutRow(
-                                workout = workout,
-                                onClick = { onNavigateToWorkout(workout.id) },
-                                onDelete = { workoutToDelete = workout }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(paddingValues),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hasBanner) {
+                        item(key = "alerts_banner") {
+                            HomeAlertsBanner(
+                                alertsState = alertsState,
+                                onActivateNotifications = onRequestNotifications,
+                                onGrantLocation = onRequestFineLocation,
+                                onRestoreBackupFolder = { autoBackupFolderLauncher.launch(null) },
+                                onRetryBackup = { viewModel.retryAutoBackup() },
+                                onDismissWarnings = { viewModel.dismissWarningsForSession() },
+                                onConfigureBackup = { autoBackupFolderLauncher.launch(null) },
+                                onSnoozeBackupReminder = { viewModel.snoozeBackupReminder() },
+                                modifier = Modifier.padding(bottom = 4.dp)
                             )
                         }
+                    }
+                    items(workouts, key = { it.id }) { workout ->
+                        WorkoutRow(
+                            workout = workout,
+                            onClick = { onNavigateToWorkout(workout.id) },
+                            onDelete = { workoutToDelete = workout }
+                        )
                     }
                 }
             }
