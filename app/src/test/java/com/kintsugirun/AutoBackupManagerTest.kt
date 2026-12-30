@@ -418,4 +418,43 @@ class AutoBackupManagerTest {
 
         assertThat(manager.backupState.value.status).isEqualTo(AutoBackupStatus.WRITE_FAILED)
     }
+
+    @Test
+    fun `refreshStatus emits PERMISSION_LOST and isAutoBackupEnabled returns false when persistedUriPermissions throws SecurityException`() = runTest(testDispatcher) {
+        val uri = mockk<Uri>()
+        every { uri.toString() } returns "content://tree/folder"
+        manager.setAutoBackupUri(uri)
+        every { contentResolver.persistedUriPermissions } throws SecurityException("Revoked")
+
+        val state = manager.refreshStatus()
+
+        assertThat(state.status).isEqualTo(AutoBackupStatus.PERMISSION_LOST)
+        assertThat(manager.isAutoBackupEnabled()).isFalse()
+    }
+
+    @Test
+    fun `selecting new valid URI after WRITE_FAILED transitions to ACTIVE on refreshStatus`() = runTest(testDispatcher) {
+        val oldUri = mockk<Uri>()
+        every { oldUri.toString() } returns "content://tree/old"
+        val newUri = mockk<Uri>()
+        every { newUri.toString() } returns "content://tree/new"
+        manager.setAutoBackupUri(oldUri)
+        stubPersistedPermission("content://tree/old", isWrite = true)
+        val mockTreeDoc = stubWritableTree(canWrite = true)
+        val mockFile = mockk<DocumentFile>()
+        val fileUri = mockk<Uri>()
+        every { mockFile.uri } returns fileUri
+        every { mockTreeDoc.findFile(AutoBackupManager.BACKUP_FILE_NAME) } returns mockFile
+        every { contentResolver.openOutputStream(fileUri, "wt") } throws IOException("Disk full")
+
+        assertThat(manager.writeBackup("""{"workouts":[]}""")).isFalse()
+        assertThat(manager.backupState.value.status).isEqualTo(AutoBackupStatus.WRITE_FAILED)
+
+        manager.setAutoBackupUri(newUri)
+        stubPersistedPermission("content://tree/new", isWrite = true)
+        val refreshed = manager.refreshStatus()
+
+        assertThat(refreshed.status).isEqualTo(AutoBackupStatus.ACTIVE)
+        assertThat(refreshed.lastAttemptSucceeded).isNull()
+    }
 }

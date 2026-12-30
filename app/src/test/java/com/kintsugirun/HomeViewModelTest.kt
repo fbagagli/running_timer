@@ -5,6 +5,7 @@ import app.cash.turbine.test
 import com.google.common.truth.Truth.assertThat
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
@@ -447,5 +448,104 @@ class HomeViewModelTest {
         testScheduler.advanceUntilIdle()
 
         assertThat(reportedStatus).isEqualTo(AutoBackupStatus.WRITE_FAILED)
+    }
+
+    @Test
+    fun `enableAutoBackup calls setAutoBackupUri, refreshStatus, and triggerAutoBackup in order`() = runTest {
+        val stateFlow = MutableStateFlow(AutoBackupState(status = AutoBackupStatus.NOT_CONFIGURED))
+        val autoBackupManager = mockk<AutoBackupManager>(relaxed = true)
+        every { autoBackupManager.backupState } returns stateFlow
+        coEvery { autoBackupManager.refreshStatus() } returns AutoBackupState(status = AutoBackupStatus.ACTIVE)
+        val mockUri = mockk<Uri>()
+
+        val viewModel = HomeViewModel(repository, autoBackupManager)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.enableAutoBackup(mockUri)
+        testScheduler.advanceUntilIdle()
+
+        coVerifyOrder {
+            autoBackupManager.setAutoBackupUri(mockUri)
+            autoBackupManager.refreshStatus()
+            repository.triggerAutoBackup()
+        }
+    }
+
+    @Test
+    fun `alertsState hides backup reminder before permissions are checked`() = runTest {
+        every { repository.getAllSessions() } returns flowOf(listOf(sampleSession1))
+        val stateFlow = MutableStateFlow(AutoBackupState(status = AutoBackupStatus.NOT_CONFIGURED))
+        val autoBackupManager = mockk<AutoBackupManager>(relaxed = true)
+        every { autoBackupManager.backupState } returns stateFlow
+
+        val viewModel = HomeViewModel(repository, autoBackupManager, wallClock = { 1_000_000L })
+        testScheduler.advanceUntilIdle()
+
+        assertThat(viewModel.alertsState.value.showBackupReminder).isFalse()
+    }
+
+    @Test
+    fun `dismissWarningsForSession keeps backup reminder suppressed when warning exists`() = runTest {
+        every { repository.getAllSessions() } returns flowOf(listOf(sampleSession1))
+        val stateFlow = MutableStateFlow(AutoBackupState(status = AutoBackupStatus.NOT_CONFIGURED))
+        val autoBackupManager = mockk<AutoBackupManager>(relaxed = true)
+        every { autoBackupManager.backupState } returns stateFlow
+
+        val viewModel = HomeViewModel(repository, autoBackupManager, wallClock = { 1_000_000L })
+        viewModel.updatePermissionStatus(notificationsEnabled = false, fineLocationGranted = true)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.dismissWarningsForSession()
+        testScheduler.advanceUntilIdle()
+
+        assertThat(viewModel.alertsState.value.showWarningsBanner).isFalse()
+        assertThat(viewModel.alertsState.value.showBackupReminder).isFalse()
+    }
+
+    @Test
+    fun `PERMISSION_LOST and WRITE_FAILED reopen a dismissed notification warning`() = runTest {
+        val stateFlow = MutableStateFlow(AutoBackupState(status = AutoBackupStatus.ACTIVE))
+        val autoBackupManager = mockk<AutoBackupManager>(relaxed = true)
+        every { autoBackupManager.backupState } returns stateFlow
+
+        val viewModel = HomeViewModel(repository, autoBackupManager)
+        viewModel.updatePermissionStatus(notificationsEnabled = false, fineLocationGranted = true)
+        testScheduler.advanceUntilIdle()
+        viewModel.dismissWarningsForSession()
+        testScheduler.advanceUntilIdle()
+        assertThat(viewModel.alertsState.value.showWarningsBanner).isFalse()
+
+        stateFlow.value = AutoBackupState(status = AutoBackupStatus.PERMISSION_LOST)
+        testScheduler.advanceUntilIdle()
+        assertThat(viewModel.alertsState.value.showWarningsBanner).isTrue()
+
+        viewModel.dismissWarningsForSession()
+        testScheduler.advanceUntilIdle()
+        assertThat(viewModel.alertsState.value.showWarningsBanner).isFalse()
+
+        stateFlow.value = AutoBackupState(status = AutoBackupStatus.WRITE_FAILED)
+        testScheduler.advanceUntilIdle()
+        assertThat(viewModel.alertsState.value.showWarningsBanner).isTrue()
+    }
+
+    @Test
+    fun `retryAutoBackup reports resulting status via callback`() = runTest {
+        val stateFlow = MutableStateFlow(AutoBackupState(status = AutoBackupStatus.WRITE_FAILED))
+        val autoBackupManager = mockk<AutoBackupManager>(relaxed = true)
+        every { autoBackupManager.backupState } returns stateFlow
+        coEvery { autoBackupManager.refreshStatus() } answers {
+            val active = AutoBackupState(status = AutoBackupStatus.ACTIVE)
+            stateFlow.value = active
+            active
+        }
+        var reportedStatus: AutoBackupStatus? = null
+
+        val viewModel = HomeViewModel(repository, autoBackupManager)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.retryAutoBackup { status -> reportedStatus = status }
+        testScheduler.advanceUntilIdle()
+
+        assertThat(reportedStatus).isEqualTo(AutoBackupStatus.ACTIVE)
     }
 }

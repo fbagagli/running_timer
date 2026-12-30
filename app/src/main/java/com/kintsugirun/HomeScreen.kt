@@ -146,6 +146,20 @@ fun HomeScreen(
         }
     }
 
+    val onRetryAutoBackup: () -> Unit = {
+        viewModel.retryAutoBackup { status ->
+            val message = when (status) {
+                AutoBackupStatus.ACTIVE -> "Auto-backup completato"
+                AutoBackupStatus.PERMISSION_LOST -> "Cartella non scrivibile: scegli un'altra cartella"
+                AutoBackupStatus.WRITE_FAILED -> "Auto-backup ancora fallito"
+                AutoBackupStatus.NOT_CONFIGURED -> "Auto-backup non configurato"
+            }
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar(message)
+            }
+        }
+    }
+
     val autoBackupFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -333,16 +347,6 @@ fun HomeScreen(
                                             autoBackupFolderLauncher.launch(null)
                                         }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Disattiva auto-backup") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            viewModel.disableAutoBackup()
-                                            coroutineScope.launch {
-                                                snackbarHostState.showSnackbar("Auto-backup disattivato")
-                                            }
-                                        }
-                                    )
                                 }
                                 AutoBackupStatus.PERMISSION_LOST -> {
                                     DropdownMenuItem(
@@ -352,23 +356,13 @@ fun HomeScreen(
                                             autoBackupFolderLauncher.launch(null)
                                         }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Disattiva auto-backup") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            viewModel.disableAutoBackup()
-                                            coroutineScope.launch {
-                                                snackbarHostState.showSnackbar("Auto-backup disattivato")
-                                            }
-                                        }
-                                    )
                                 }
                                 AutoBackupStatus.WRITE_FAILED -> {
                                     DropdownMenuItem(
                                         text = { Text("Riprova auto-backup") },
                                         onClick = {
                                             menuExpanded = false
-                                            viewModel.retryAutoBackup()
+                                            onRetryAutoBackup()
                                         }
                                     )
                                     DropdownMenuItem(
@@ -378,17 +372,19 @@ fun HomeScreen(
                                             autoBackupFolderLauncher.launch(null)
                                         }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Disattiva auto-backup") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            viewModel.disableAutoBackup()
-                                            coroutineScope.launch {
-                                                snackbarHostState.showSnackbar("Auto-backup disattivato")
-                                            }
-                                        }
-                                    )
                                 }
+                            }
+                            if (autoBackupState.status != AutoBackupStatus.NOT_CONFIGURED) {
+                                DropdownMenuItem(
+                                    text = { Text("Disattiva auto-backup") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        viewModel.disableAutoBackup()
+                                        coroutineScope.launch {
+                                            snackbarHostState.showSnackbar("Auto-backup disattivato")
+                                        }
+                                    }
+                                )
                             }
                         }
                     }
@@ -438,7 +434,7 @@ fun HomeScreen(
                             onActivateNotifications = onRequestNotifications,
                             onGrantLocation = onRequestFineLocation,
                             onRestoreBackupFolder = { autoBackupFolderLauncher.launch(null) },
-                            onRetryBackup = { viewModel.retryAutoBackup() },
+                            onRetryBackup = onRetryAutoBackup,
                             onDismissWarnings = { viewModel.dismissWarningsForSession() },
                             onConfigureBackup = { autoBackupFolderLauncher.launch(null) },
                             onSnoozeBackupReminder = { viewModel.snoozeBackupReminder() }
@@ -471,7 +467,7 @@ fun HomeScreen(
                                 onActivateNotifications = onRequestNotifications,
                                 onGrantLocation = onRequestFineLocation,
                                 onRestoreBackupFolder = { autoBackupFolderLauncher.launch(null) },
-                                onRetryBackup = { viewModel.retryAutoBackup() },
+                                onRetryBackup = onRetryAutoBackup,
                                 onDismissWarnings = { viewModel.dismissWarningsForSession() },
                                 onConfigureBackup = { autoBackupFolderLauncher.launch(null) },
                                 onSnoozeBackupReminder = { viewModel.snoozeBackupReminder() },

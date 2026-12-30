@@ -55,50 +55,47 @@ class HomeViewModel(
 
     private val _notificationsEnabled = MutableStateFlow(true)
     private val _fineLocationGranted = MutableStateFlow(true)
-    private val _warningsDismissedForSession = MutableStateFlow(false)
+    private val _permissionsChecked = MutableStateFlow(false)
+    private val _dismissedWarningKeys = MutableStateFlow<Set<String>?>(null)
     private val _clockTick = MutableStateFlow(wallClock())
-    private var previousWarningKeys: Set<String> = emptySet()
+
+    private fun computeWarningKeys(
+        notificationsEnabled: Boolean,
+        fineLocationGranted: Boolean,
+        autoBackupStatus: AutoBackupStatus
+    ): Set<String> = buildSet {
+        if (!notificationsEnabled) add("notifications")
+        if (!fineLocationGranted) add("location")
+        if (autoBackupStatus == AutoBackupStatus.PERMISSION_LOST) add("backup_lost")
+        if (autoBackupStatus == AutoBackupStatus.WRITE_FAILED) add("backup_write_failed")
+    }
 
     val alertsState: StateFlow<HomeAlertsState> = combine(
         autoBackupState,
         sessions,
-        _notificationsEnabled,
-        _fineLocationGranted,
-        combine(_warningsDismissedForSession, _clockTick) { dismissed, now -> dismissed to now }
-    ) { backup, sessionsList, notificationsEnabled, fineLocationGranted, (dismissed, now) ->
+        combine(_notificationsEnabled, _fineLocationGranted, _permissionsChecked) { notif, loc, checked ->
+            Triple(notif, loc, checked)
+        },
+        combine(_dismissedWarningKeys, _clockTick) { dismissedKeys, now -> dismissedKeys to now }
+    ) { backup, sessionsList, (notificationsEnabled, fineLocationGranted, permissionsChecked), (dismissedKeys, now) ->
         val autoBackupProblem = when (backup.status) {
             AutoBackupStatus.PERMISSION_LOST,
             AutoBackupStatus.WRITE_FAILED -> backup.status
             else -> null
         }
 
-        val currentWarningKeys = buildSet {
-            if (!notificationsEnabled) add("notifications")
-            if (!fineLocationGranted) add("location")
-            if (autoBackupProblem == AutoBackupStatus.PERMISSION_LOST) add("backup_lost")
-            if (autoBackupProblem == AutoBackupStatus.WRITE_FAILED) add("backup_write_failed")
-        }
-
-        val hasNewWarning = currentWarningKeys.any { it !in previousWarningKeys }
-        previousWarningKeys = currentWarningKeys
-
-        val effectivelyDismissed = if (hasNewWarning) {
-            if (_warningsDismissedForSession.value) {
-                _warningsDismissedForSession.value = false
-            }
-            false
-        } else {
-            dismissed
-        }
-
+        val currentWarningKeys = computeWarningKeys(notificationsEnabled, fineLocationGranted, backup.status)
         val hasAnyWarning = currentWarningKeys.isNotEmpty()
-        val showBackupReminder = !hasAnyWarning &&
+        val isDismissed = dismissedKeys != null && currentWarningKeys.all { it in dismissedKeys }
+
+        val showBackupReminder = permissionsChecked &&
+            !hasAnyWarning &&
             backup.status == AutoBackupStatus.NOT_CONFIGURED &&
             sessionsList.isNotEmpty() &&
             now >= backup.reminderSnoozedUntil
 
         HomeAlertsState(
-            showWarningsBanner = hasAnyWarning && !effectivelyDismissed,
+            showWarningsBanner = hasAnyWarning && !isDismissed,
             missingNotifications = !notificationsEnabled,
             missingFineLocation = !fineLocationGranted,
             autoBackupProblem = autoBackupProblem,
@@ -123,6 +120,7 @@ class HomeViewModel(
     fun updatePermissionStatus(notificationsEnabled: Boolean, fineLocationGranted: Boolean) {
         _notificationsEnabled.value = notificationsEnabled
         _fineLocationGranted.value = fineLocationGranted
+        _permissionsChecked.value = true
         _clockTick.value = wallClock()
     }
 
@@ -133,15 +131,20 @@ class HomeViewModel(
         }
     }
 
-    fun retryAutoBackup() {
+    fun retryAutoBackup(onComplete: ((AutoBackupStatus) -> Unit)? = null) {
         viewModelScope.launch {
             repository.triggerAutoBackup()
             autoBackupManager?.refreshStatus()
+            onComplete?.invoke(autoBackupState.value.status)
         }
     }
 
     fun dismissWarningsForSession() {
-        _warningsDismissedForSession.value = true
+        _dismissedWarningKeys.value = computeWarningKeys(
+            notificationsEnabled = _notificationsEnabled.value,
+            fineLocationGranted = _fineLocationGranted.value,
+            autoBackupStatus = autoBackupState.value.status
+        )
     }
 
     fun snoozeBackupReminder() {

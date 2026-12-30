@@ -1,7 +1,6 @@
 package com.kintsugirun
 
 import android.Manifest
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -111,11 +110,8 @@ object PermissionStatusHelper {
         sdkInt: Int = Build.VERSION.SDK_INT
     ): Intent {
         if (sdkInt >= Build.VERSION_CODES.O) {
-            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            return Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                 putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-            }
-            if (intent.resolveActivity(context.packageManager) != null) {
-                return intent
             }
         }
         return buildAppDetailsSettingsIntent(context)
@@ -129,12 +125,8 @@ object PermissionStatusHelper {
 
     fun openSettingsSafely(context: Context, intent: Intent) {
         try {
-            if (intent.resolveActivity(context.packageManager) != null) {
-                context.startActivity(intent)
-            } else {
-                context.startActivity(buildAppDetailsSettingsIntent(context))
-            }
-        } catch (_: ActivityNotFoundException) {
+            context.startActivity(intent)
+        } catch (_: Exception) {
             try {
                 context.startActivity(buildAppDetailsSettingsIntent(context))
             } catch (_: Exception) {
