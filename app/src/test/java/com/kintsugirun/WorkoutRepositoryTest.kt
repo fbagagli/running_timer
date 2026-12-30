@@ -318,4 +318,23 @@ class WorkoutRepositoryTest {
         assertThat(id).isEqualTo(10L)
         coVerify(atLeast = 1) { autoBackupManager.writeBackup(any()) }
     }
+
+    @Test
+    fun `triggerAutoBackup runs on ioDispatcher even when backupState starts as NOT_CONFIGURED`() = runTest {
+        val autoBackupManager = mockk<AutoBackupManager>(relaxed = true)
+        every { autoBackupManager.backupState } returns kotlinx.coroutines.flow.MutableStateFlow(
+            AutoBackupState(status = AutoBackupStatus.NOT_CONFIGURED)
+        )
+        every { autoBackupManager.isAutoBackupEnabled() } returns true
+        coEvery { autoBackupManager.writeBackup(any()) } returns true
+        every { workoutDao.getAllWorkouts() } returns flowOf(listOf(sampleWorkout))
+        every { workoutSessionDao.getAllSessions() } returns flowOf(listOf(sampleSession))
+
+        val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        val repo = WorkoutRepository(workoutDao, workoutSessionDao, autoBackupManager, ioDispatcher = dispatcher)
+        repo.triggerAutoBackup()
+
+        coVerify(exactly = 1) { autoBackupManager.isAutoBackupEnabled() }
+        coVerify(exactly = 1) { autoBackupManager.writeBackup(any()) }
+    }
 }

@@ -73,7 +73,7 @@ class WorkoutRepository(
         workoutSessionDao.deleteAllSessions()
     }
 
-    suspend fun triggerAutoBackup() {
+    suspend fun triggerAutoBackup() = withContext(ioDispatcher) {
         if (autoBackupManager?.isAutoBackupEnabled() == true) {
             try {
                 val workouts = getAllWorkoutsList()
