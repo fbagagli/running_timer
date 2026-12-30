@@ -1,6 +1,9 @@
 package com.kintsugirun
 
+import android.Manifest
+import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -10,6 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsRun
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
@@ -20,7 +24,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -41,14 +50,99 @@ fun HomeScreen(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val workouts by viewModel.workouts.collectAsState()
     val sessions by viewModel.sessions.collectAsState()
-    val isAutoBackupEnabled by viewModel.isAutoBackupEnabled.collectAsState()
+    val autoBackupState by viewModel.autoBackupState.collectAsState()
+    val alertsState by viewModel.alertsState.collectAsState()
     var workoutToDelete by remember { mutableStateOf<Workout?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
     var showAudioSettingsDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val effectiveAudioPreferences = audioPreferences ?: viewModel.audioPreferences ?: remember(context) { AudioPreferences(context) }
+
+    val refreshPermissions = {
+        viewModel.updatePermissionStatus(
+            notificationsEnabled = PermissionStatusHelper.areNotificationsEnabled(context),
+            fineLocationGranted = PermissionStatusHelper.hasFineLocationPermission(context)
+        )
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshPermissions()
+                viewModel.refreshAutoBackupStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        PermissionStatusHelper.markNotificationsRequested(context)
+        refreshPermissions()
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        PermissionStatusHelper.markLocationRequested(context)
+        refreshPermissions()
+    }
+
+    val onRequestNotifications = {
+        val activity = context as? Activity
+        val shouldShowRationale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && activity != null) {
+            ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            false
+        }
+        val action = PermissionStatusHelper.decideNotificationAction(
+            sdkInt = Build.VERSION.SDK_INT,
+            hasRequestedBefore = PermissionStatusHelper.hasRequestedNotifications(context),
+            shouldShowRationale = shouldShowRationale
+        )
+        if (action == PermissionAction.REQUEST_RUNTIME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            PermissionStatusHelper.markNotificationsRequested(context)
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            PermissionStatusHelper.openSettingsSafely(
+                context,
+                PermissionStatusHelper.buildNotificationSettingsIntent(context)
+            )
+        }
+    }
+
+    val onRequestFineLocation = {
+        val activity = context as? Activity
+        val shouldShowRationale = activity != null && ActivityCompat.shouldShowRequestPermissionRationale(
+            activity,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        )
+        val action = PermissionStatusHelper.decideLocationAction(
+            hasRequestedBefore = PermissionStatusHelper.hasRequestedLocation(context),
+            shouldShowRationale = shouldShowRationale
+        )
+        if (action == PermissionAction.REQUEST_RUNTIME) {
+            PermissionStatusHelper.markLocationRequested(context)
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        } else {
+            PermissionStatusHelper.openSettingsSafely(
+                context,
+                PermissionStatusHelper.buildAppDetailsSettingsIntent(context)
+            )
+        }
+    }
 
     val autoBackupFolderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -62,9 +156,8 @@ fun HomeScreen(
                     snackbarHostState.showSnackbar("Auto-backup attivato")
                 }
             } catch (_: Exception) {
-                viewModel.enableAutoBackup(uri)
                 coroutineScope.launch {
-                    snackbarHostState.showSnackbar("Auto-backup attivato")
+                    snackbarHostState.showSnackbar("Impossibile ottenere il permesso permanente per la cartella selezionata")
                 }
             }
         }
@@ -188,32 +281,105 @@ fun HomeScreen(
                                 }
                             )
                             HorizontalDivider()
-                            if (!isAutoBackupEnabled) {
-                                DropdownMenuItem(
-                                    text = { Text("Attiva auto-backup continuo...") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        autoBackupFolderLauncher.launch(null)
+                            val statusLabel = when (autoBackupState.status) {
+                                AutoBackupStatus.ACTIVE -> "Auto-backup: attivo"
+                                AutoBackupStatus.PERMISSION_LOST -> "Auto-backup: permesso mancante"
+                                AutoBackupStatus.WRITE_FAILED -> "Auto-backup: ultimo tentativo fallito"
+                                AutoBackupStatus.NOT_CONFIGURED -> "Auto-backup: non configurato"
+                            }
+                            DropdownMenuItem(
+                                enabled = false,
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = statusLabel,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = formatBackupTimestamp(autoBackupState.lastSuccessTimestamp, "mai"),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                )
-                            } else {
-                                DropdownMenuItem(
-                                    text = { Text("Auto-backup attivo (cambia cartella)") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        autoBackupFolderLauncher.launch(null)
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Disattiva auto-backup") },
-                                    onClick = {
-                                        menuExpanded = false
-                                        viewModel.disableAutoBackup()
-                                        coroutineScope.launch {
-                                            snackbarHostState.showSnackbar("Auto-backup disattivato")
+                                },
+                                onClick = {}
+                            )
+                            when (autoBackupState.status) {
+                                AutoBackupStatus.NOT_CONFIGURED -> {
+                                    DropdownMenuItem(
+                                        text = { Text("Attiva auto-backup continuo...") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            autoBackupFolderLauncher.launch(null)
                                         }
-                                    }
-                                )
+                                    )
+                                }
+                                AutoBackupStatus.ACTIVE -> {
+                                    DropdownMenuItem(
+                                        text = { Text("Cambia cartella auto-backup...") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            autoBackupFolderLauncher.launch(null)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Disattiva auto-backup") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            viewModel.disableAutoBackup()
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar("Auto-backup disattivato")
+                                            }
+                                        }
+                                    )
+                                }
+                                AutoBackupStatus.PERMISSION_LOST -> {
+                                    DropdownMenuItem(
+                                        text = { Text("Ripristina cartella auto-backup...") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            autoBackupFolderLauncher.launch(null)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Disattiva auto-backup") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            viewModel.disableAutoBackup()
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar("Auto-backup disattivato")
+                                            }
+                                        }
+                                    )
+                                }
+                                AutoBackupStatus.WRITE_FAILED -> {
+                                    DropdownMenuItem(
+                                        text = { Text("Riprova auto-backup") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            viewModel.retryAutoBackup()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Cambia cartella auto-backup...") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            autoBackupFolderLauncher.launch(null)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Disattiva auto-backup") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            viewModel.disableAutoBackup()
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar("Auto-backup disattivato")
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -247,32 +413,48 @@ fun HomeScreen(
         }
     ) { paddingValues ->
         if (selectedTab == 0) {
-            if (workouts.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(paddingValues),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Nessun allenamento trovato. Tocca 'Crea Allenamento' o scansiona un codice QR.",
-                        style = MaterialTheme.typography.bodyLarge
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(paddingValues),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(workouts, key = { it.id }) { workout ->
-                        WorkoutRow(
-                            workout = workout,
-                            onClick = { onNavigateToWorkout(workout.id) },
-                            onDelete = { workoutToDelete = workout }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(paddingValues)
+            ) {
+                HomeAlertsBanner(
+                    alertsState = alertsState,
+                    onActivateNotifications = onRequestNotifications,
+                    onGrantLocation = onRequestFineLocation,
+                    onRestoreBackupFolder = { autoBackupFolderLauncher.launch(null) },
+                    onRetryBackup = { viewModel.retryAutoBackup() },
+                    onDismissWarnings = { viewModel.dismissWarningsForSession() },
+                    onConfigureBackup = { autoBackupFolderLauncher.launch(null) },
+                    onSnoozeBackupReminder = { viewModel.snoozeBackupReminder() },
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)
+                )
+
+                if (workouts.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Nessun allenamento trovato. Tocca 'Crea Allenamento' o scansiona un codice QR.",
+                            style = MaterialTheme.typography.bodyLarge
                         )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(workouts, key = { it.id }) { workout ->
+                            WorkoutRow(
+                                workout = workout,
+                                onClick = { onNavigateToWorkout(workout.id) },
+                                onDelete = { workoutToDelete = workout }
+                            )
+                        }
                     }
                 }
             }
@@ -314,6 +496,174 @@ fun HomeScreen(
             )
         }
     }
+}
+
+@Composable
+private fun HomeAlertsBanner(
+    alertsState: HomeAlertsState,
+    onActivateNotifications: () -> Unit,
+    onGrantLocation: () -> Unit,
+    onRestoreBackupFolder: () -> Unit,
+    onRetryBackup: () -> Unit,
+    onDismissWarnings: () -> Unit,
+    onConfigureBackup: () -> Unit,
+    onSnoozeBackupReminder: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (alertsState.showWarningsBanner) {
+        Card(
+            modifier = modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer
+            )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Azioni richieste",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    IconButton(onClick = onDismissWarnings) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Chiudi avviso"
+                        )
+                    }
+                }
+
+                if (alertsState.missingNotifications) {
+                    AlertActionRow(
+                        label = "Notifiche disattivate",
+                        actionText = "Attiva",
+                        onAction = onActivateNotifications
+                    )
+                }
+
+                if (alertsState.missingFineLocation) {
+                    AlertActionRow(
+                        label = "GPS preciso non attivo",
+                        actionText = "Consenti",
+                        onAction = onGrantLocation
+                    )
+                }
+
+                when (alertsState.autoBackupProblem) {
+                    AutoBackupStatus.PERMISSION_LOST -> {
+                        AlertActionRow(
+                            label = "Auto-backup interrotto",
+                            subtitle = formatBackupTimestamp(alertsState.lastSuccessfulBackupTimestamp, "nessuno"),
+                            actionText = "Ripristina",
+                            onAction = onRestoreBackupFolder
+                        )
+                    }
+                    AutoBackupStatus.WRITE_FAILED -> {
+                        AlertActionRow(
+                            label = "Ultimo auto-backup fallito",
+                            subtitle = formatBackupTimestamp(alertsState.lastSuccessfulBackupTimestamp, "nessuno"),
+                            actionText = "Riprova",
+                            onAction = onRetryBackup
+                        )
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    } else if (alertsState.showBackupReminder) {
+        Card(
+            modifier = modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Proteggi i tuoi dati",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    IconButton(onClick = onSnoozeBackupReminder) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Ricorda più tardi"
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Nessun auto-backup attivo.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onConfigureBackup) {
+                        Text("Configura")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlertActionRow(
+    label: String,
+    actionText: String,
+    onAction: () -> Unit,
+    subtitle: String? = null
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+        TextButton(onClick = onAction) {
+            Text(actionText)
+        }
+    }
+}
+
+private fun formatBackupTimestamp(timestamp: Long?, emptyLabel: String = "mai"): String {
+    if (timestamp == null || timestamp <= 0L) {
+        return "Ultimo backup: $emptyLabel"
+    }
+    val formatter = SimpleDateFormat("d MMM, HH:mm", Locale.ITALIAN)
+    return "Ultimo backup: ${formatter.format(Date(timestamp))}"
 }
 
 @Composable
